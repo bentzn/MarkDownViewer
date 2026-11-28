@@ -1,7 +1,9 @@
 package com.bentzn.commandline.markdownviewer;
 
 import java.awt.BasicStroke;
+import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Cursor;
 import java.awt.Component;
 import java.awt.Desktop;
 import java.awt.Font;
@@ -12,20 +14,28 @@ import java.awt.Rectangle;
 import java.awt.RenderingHints;
 import java.awt.Shape;
 import java.awt.Toolkit;
+import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.Rectangle2D;
 import java.io.File;
 import java.io.IOException;
+import java.io.Reader;
 import java.io.StringReader;
+import java.io.Writer;
 import java.lang.reflect.Field;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Properties;
+import java.util.function.Supplier;
 
 import javax.swing.ButtonGroup;
 import javax.swing.ImageIcon;
@@ -41,9 +51,11 @@ import javax.swing.JScrollBar;
 import javax.swing.JScrollPane;
 import javax.swing.KeyStroke;
 import javax.swing.SwingUtilities;
+import javax.swing.UIDefaults;
 import javax.swing.UIManager;
 import javax.swing.event.HyperlinkEvent;
 import javax.swing.filechooser.FileNameExtensionFilter;
+import javax.swing.plaf.FontUIResource;
 import javax.swing.text.AttributeSet;
 import javax.swing.text.BadLocationException;
 import javax.swing.text.ComponentView;
@@ -57,13 +69,15 @@ import javax.swing.text.html.HTML;
 import javax.swing.text.html.HTMLDocument;
 import javax.swing.text.html.HTMLEditorKit;
 import javax.swing.text.html.ListView;
+import javax.swing.text.html.ParagraphView;
 
 import com.formdev.flatlaf.FlatLightLaf;
 import com.formdev.flatlaf.util.UIScale;
 
 /**
- * Read-only Markdown viewer. One menu item, File &gt; Open file, and an
- * optional command line argument naming the file to show.
+ * Read-only Markdown viewer. File &gt; Open file, File &gt; Reload, and an
+ * optional command line argument naming the file to show. Typography &gt;
+ * Edit chooses and edits the typography the document is set in.
  *
  * @author Claude/bentzn
  */
@@ -75,14 +89,29 @@ public class MarkdownViewerGUI extends JFrame {
 
     private final transient MarkdownHtml mdHtml = new MarkdownHtml();
     private final JEditorPane paneView = new JEditorPane();
-    private final HTMLEditorKit kitHtml = new SafeHtmlKit();
+    private final HTMLEditorKit kitHtml = new SafeHtmlKit(this::activeTypography);
     private final JScrollPane scroll = new JScrollPane(paneView);
+    private final JMenu menuTypo = new JMenu("Typography");
+    private transient FileWatcher watcher;
+    private final SearchBar barSearch = new SearchBar(paneView);
 
     private static final int[] ARR_PERCENT = {50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300};
 
+    private static final Path PATH_SETTINGS = Path.of(System.getProperty("user.home"), ".markdown-viewer", "settings");
+    private static final String KEY_SCALE_PERCENT = "ui.scale.percent";
+    /** The key this setting was written under before it covered the whole UI. */
+    private static final String KEY_SCALE_OLD = "font.percent";
+    private static final String KEY_TYPOGRAPHY = "typography";
+
     private File fileCurrent;
     private String markdownCurrent;
-    private int percentFont = 100;
+    private int percentScale = 100;
+
+    private final transient Map<Object, Font> mapFontBase;
+    private transient List<Typography> lstTypo;
+    private transient Typography typoActive;
+    private String nameTypo = TypographyStore.NAME_STANDARD;
+    private final transient PdfOptions optionsPdf = new PdfOptions();
 
 
     public static void main(String[] args) {
@@ -99,9 +128,19 @@ public class MarkdownViewerGUI extends JFrame {
     public MarkdownViewerGUI() {
         super(APP_NAME);
 
+        mapFontBase = captureFonts();
+
         setIcon();
+
+        Font fontDefault = UIManager.getFont("Label.font");
+        lstTypo = TypographyStore.load(fontDefault.getFamily(), fontDefault.getSize());
+
+        loadSettings();
+        typoActive = byName(nameTypo);
+        scaleUiFonts();
+
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        setSize(1000, 1100);
+        setSize(1500, 1650);
         setLocationRelativeTo(null);
 
         JMenuItem itemOpen = new JMenuItem("Open file");
@@ -109,13 +148,32 @@ public class MarkdownViewerGUI extends JFrame {
                 Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()));
         itemOpen.addActionListener(evt -> chooseFile());
 
+        JMenuItem itemReload = new JMenuItem("Reload");
+        itemReload.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_F5, 0));
+        itemReload.addActionListener(evt -> reload());
+
+        JMenuItem itemPdf = new JMenuItem("Export to PDF...");
+        itemPdf.addActionListener(evt -> exportPdf());
+
         JMenu menuFile = new JMenu("File");
         menuFile.setMnemonic(KeyEvent.VK_F);
         menuFile.add(itemOpen);
+        menuFile.add(itemReload);
+        menuFile.addSeparator();
+        menuFile.add(itemPdf);
+
+        menuTypo.setMnemonic(KeyEvent.VK_T);
+        fillMenuTypography();
+
+        JMenu menuUi = new JMenu("UI");
+        menuUi.setMnemonic(KeyEvent.VK_U);
+        menuUi.add(menuUiScaling());
+        menuUi.add(menuTypo);
 
         JMenuBar barMenu = new JMenuBar();
         barMenu.add(menuFile);
-        barMenu.add(menuFontSize());
+        barMenu.add(menuUi);
+        barMenu.add(menuSearch());
         setJMenuBar(barMenu);
 
         kitHtml.setAutoFormSubmission(false);
@@ -128,29 +186,312 @@ public class MarkdownViewerGUI extends JFrame {
         scroll.setBorder(null);
         scroll.getVerticalScrollBar().setUnitIncrement(UIScale.scale(16));
         scroll.getHorizontalScrollBar().setUnitIncrement(UIScale.scale(16));
-        add(scroll);
+        add(scroll, BorderLayout.CENTER);
+        add(barSearch, BorderLayout.SOUTH);
+
+        watcher = new FileWatcher(this::onFileChanged);
+
+        if (percentScale != 100)
+            SwingUtilities.updateComponentTreeUI(this);
     }
 
 
     /**
-     * @return radio items setting the font size as a percentage of the
-     *         look and feel's default font size
+     * @return radio items setting the scale the whole application is drawn
+     *         at: the document and the application's own windows alike
      */
-    private JMenu menuFontSize() {
-        JMenu menu = new JMenu("Font size");
+    private JMenu menuUiScaling() {
+        JMenu menu = new JMenu("UI scaling");
         menu.setMnemonic(KeyEvent.VK_S);
         ButtonGroup grp = new ButtonGroup();
         for (int percent : ARR_PERCENT) {
-            JRadioButtonMenuItem item = new JRadioButtonMenuItem(percent + " %", percent == percentFont);
+            JRadioButtonMenuItem item = new JRadioButtonMenuItem(percent + " %", percent == percentScale);
             item.addActionListener(evt -> {
-                percentFont = percent;
-                render(true);
+                percentScale = percent;
+                saveSettings();
+                rescale();
             });
             grp.add(item);
             menu.add(item);
         }
 
         return menu;
+    }
+
+
+    /**
+     * Asks for the page and where to put the PDF, then writes it on a thread
+     * of its own, since rendering a long document takes a moment. The
+     * typography and the page settings are copied first, so that changing
+     * either while the export runs cannot change what is written.
+     */
+    private void exportPdf() {
+        if (fileCurrent == null) {
+            JOptionPane.showMessageDialog(this, "Open a file first", APP_NAME,
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+
+        PdfExportDialog dlg = new PdfExportDialog(this, optionsPdf);
+        dlg.setVisible(true);
+        if (!dlg.isConfirmed())
+            return;
+
+        dlg.fill(optionsPdf);
+        saveSettings();
+
+        JFileChooser chooser = new JFileChooser(fileCurrent.getParentFile());
+        chooser.setFileFilter(new FileNameExtensionFilter("PDF", "pdf"));
+        chooser.setSelectedFile(PdfExporter.suggest(fileCurrent));
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION)
+            return;
+
+        File fileChosen = chooser.getSelectedFile();
+        if (!fileChosen.getName().toLowerCase(Locale.ROOT).endsWith(".pdf"))
+            fileChosen = new File(fileChosen.getPath() + ".pdf");
+
+        if (fileChosen.exists()) {
+            int answer = JOptionPane.showConfirmDialog(this,
+                    fileChosen.getName() + " already exists.\nOverwrite it?", APP_NAME,
+                    JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+            if (answer != JOptionPane.YES_OPTION)
+                return;
+        }
+
+        File filePdf = fileChosen;
+        File fileMd = fileCurrent;
+        String markdown = markdownCurrent;
+        Typography typo = typoActive.copy(typoActive.getName());
+        PdfOptions options = optionsPdf.copy();
+
+        setCursor(Cursor.getPredefinedCursor(Cursor.WAIT_CURSOR));
+        Thread thrExport = new Thread(() -> {
+            String error = null;
+            try {
+                PdfExporter.export(markdown, typo, fileMd, filePdf, options);
+            }
+            catch (IOException | RuntimeException ex) {
+                error = String.valueOf(ex);
+            }
+
+            String message = error;
+            SwingUtilities.invokeLater(() -> {
+                setCursor(Cursor.getDefaultCursor());
+                if (message == null)
+                    JOptionPane.showMessageDialog(this, "Wrote " + filePdf, APP_NAME,
+                            JOptionPane.INFORMATION_MESSAGE);
+                else
+                    JOptionPane.showMessageDialog(this, "Cannot write " + filePdf + "\n" + message,
+                            APP_NAME, JOptionPane.ERROR_MESSAGE);
+            });
+        }, "pdf-export");
+        thrExport.setDaemon(true);
+        thrExport.start();
+    }
+
+
+    /**
+     * @return the items that drive the search bar
+     */
+    private JMenu menuSearch() {
+        JMenuItem itemFind = new JMenuItem("Find...");
+        itemFind.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_F,
+                Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx()));
+        itemFind.addActionListener(evt -> barSearch.activate());
+
+        JMenuItem itemNext = new JMenuItem("Find next");
+        itemNext.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_F3, 0));
+        itemNext.addActionListener(evt -> barSearch.step(1));
+
+        JMenuItem itemPrev = new JMenuItem("Find previous");
+        itemPrev.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_F3, InputEvent.SHIFT_DOWN_MASK));
+        itemPrev.addActionListener(evt -> barSearch.step(-1));
+
+        JMenu menu = new JMenu("Search");
+        menu.setMnemonic(KeyEvent.VK_R);
+        menu.add(itemFind);
+        menu.add(itemNext);
+        menu.add(itemPrev);
+
+        return menu;
+    }
+
+
+    /**
+     * @return the look and feel's fonts as they are before any scaling,
+     *         taken once the look and feel is in place
+     */
+    private static Map<Object, Font> captureFonts() {
+        Map<Object, Font> mapFont = new HashMap<>();
+        UIDefaults defaults = UIManager.getDefaults();
+        for (Object key : new ArrayList<>(defaults.keySet())) {
+            Object value = defaults.get(key);
+            if (value instanceof Font)
+                mapFont.put(key, (Font) value);
+        }
+
+        return mapFont;
+    }
+
+
+    /**
+     * Puts the look and feel's fonts back in at the current scale. FlatLaf
+     * sizes the rest of a component from its font, so this scales menus,
+     * dialogs and scroll bars with the text.
+     */
+    private void scaleUiFonts() {
+        for (Map.Entry<Object, Font> entry : mapFontBase.entrySet()) {
+            Font font = entry.getValue();
+            float size = Math.max(1f, font.getSize2D() * percentScale / 100f);
+            UIManager.put(entry.getKey(), new FontUIResource(font.deriveFont(size)));
+        }
+    }
+
+
+    /**
+     * Applies a new scale to the application's own windows and to the
+     * document.
+     */
+    private void rescale() {
+        scaleUiFonts();
+        SwingUtilities.updateComponentTreeUI(this);
+        paneView.setEditorKit(kitHtml);
+        paneView.setBackground(background());
+        render(true);
+    }
+
+
+    /**
+     * Fills the Typography menu with one radio item per saved typography and
+     * the item that opens the editor. Called again whenever the set of
+     * typographies changes.
+     */
+    private void fillMenuTypography() {
+        menuTypo.removeAll();
+        ButtonGroup grp = new ButtonGroup();
+        for (Typography typo : lstTypo) {
+            JRadioButtonMenuItem item = new JRadioButtonMenuItem(typo.getName(), typo == typoActive);
+            item.addActionListener(evt -> {
+                typoActive = typo;
+                nameTypo = typo.getName();
+                saveSettings();
+                render(true);
+            });
+            grp.add(item);
+            menuTypo.add(item);
+        }
+
+        menuTypo.addSeparator();
+        JMenuItem itemEdit = new JMenuItem("Edit...");
+        itemEdit.addActionListener(evt -> editTypography());
+        menuTypo.add(itemEdit);
+    }
+
+
+    /**
+     * Opens the typography editor. Every change it makes is shown at once;
+     * OK saves the typographies, Cancel puts the viewer back the way it was.
+     */
+    private void editTypography() {
+        Typography typoBefore = typoActive;
+        TypographyDialog dlg = new TypographyDialog(this, lstTypo, typoActive.getName(), typo -> {
+            typoActive = typo;
+            render(true);
+        });
+        dlg.setVisible(true);
+
+        if (dlg.isConfirmed()) {
+            lstTypo = dlg.getTypographies();
+            nameTypo = dlg.getActiveName();
+            typoActive = byName(nameTypo);
+            TypographyStore.saveAll(lstTypo);
+            saveSettings();
+            fillMenuTypography();
+        }
+        else
+            typoActive = typoBefore;
+
+        render(true);
+    }
+
+
+    /**
+     * @return the typography the document is rendered in; null until the
+     *         typographies have been loaded
+     */
+    private Typography activeTypography() {
+        return typoActive;
+    }
+
+
+    /**
+     * @param name a typography name
+     * @return the typography of that name, or the first one when the name is
+     *         unknown
+     */
+    private Typography byName(String name) {
+        for (Typography typo : lstTypo) {
+            if (typo.getName().equals(name))
+                return typo;
+        }
+
+        nameTypo = lstTypo.get(0).getName();
+        return lstTypo.get(0);
+    }
+
+
+    /**
+     * Reads {@code ~/.markdown-viewer/settings}. A missing or unreadable file
+     * and a font percentage that is not one of the menu's values leave the
+     * defaults in place.
+     */
+    private void loadSettings() {
+        if (!Files.isRegularFile(PATH_SETTINGS))
+            return;
+
+        Properties props = new Properties();
+        try (Reader reader = Files.newBufferedReader(PATH_SETTINGS, StandardCharsets.UTF_8)) {
+            props.load(reader);
+        }
+        catch (IOException | RuntimeException ex) {
+            System.out.println("Failed to read " + PATH_SETTINGS + ": " + ex.getMessage());
+            return;
+        }
+
+        String strPercent = props.getProperty(KEY_SCALE_PERCENT, props.getProperty(KEY_SCALE_OLD, ""))
+                .trim();
+        for (int percent : ARR_PERCENT) {
+            if (String.valueOf(percent).equals(strPercent))
+                percentScale = percent;
+        }
+
+        String strTypo = props.getProperty(KEY_TYPOGRAPHY, "").trim();
+        if (!strTypo.isEmpty())
+            nameTypo = strTypo;
+
+        optionsPdf.load(props);
+    }
+
+
+    /**
+     * Writes {@code ~/.markdown-viewer/settings}, creating the directory if
+     * needed. A failure is logged, not shown; the setting still applies for
+     * this run.
+     */
+    private void saveSettings() {
+        Properties props = new Properties();
+        props.setProperty(KEY_SCALE_PERCENT, String.valueOf(percentScale));
+        props.setProperty(KEY_TYPOGRAPHY, nameTypo);
+        optionsPdf.store(props);
+        try {
+            Files.createDirectories(PATH_SETTINGS.getParent());
+            try (Writer writer = Files.newBufferedWriter(PATH_SETTINGS, StandardCharsets.UTF_8)) {
+                props.store(writer, APP_NAME);
+            }
+        }
+        catch (IOException | RuntimeException ex) {
+            System.out.println("Failed to write " + PATH_SETTINGS + ": " + ex.getMessage());
+        }
     }
 
 
@@ -170,6 +511,26 @@ public class MarkdownViewerGUI extends JFrame {
      * @param fileMd the Markdown file
      */
     void open(File fileMd) {
+        load(fileMd, false);
+    }
+
+
+    /**
+     * Re-reads the current file from disk, keeping the scroll position. Does
+     * nothing when no file is open.
+     */
+    private void reload() {
+        if (fileCurrent != null)
+            load(fileCurrent, true);
+    }
+
+
+    /**
+     * @param fileMd     the Markdown file
+     * @param keepScroll true to keep the relative scroll position, false to
+     *                   start at the top
+     */
+    private void load(File fileMd, boolean keepScroll) {
         String markdown;
         try {
             markdown = Files.readString(fileMd.toPath(), StandardCharsets.UTF_8);
@@ -183,12 +544,28 @@ public class MarkdownViewerGUI extends JFrame {
         fileCurrent = fileMd;
         markdownCurrent = markdown;
         setTitle(fileMd.getName() + " - " + APP_NAME);
-        render(false);
+        watcher.watch(fileMd);
+        render(keepScroll);
     }
 
 
     /**
-     * Renders the current file at the current font size.
+     * Called from the watcher's thread when the file on disk changed. A file
+     * that is being replaced rather than written in place can be absent for
+     * a moment, so a read that fails is ignored and the next event picks the
+     * file up again.
+     */
+    private void onFileChanged() {
+        SwingUtilities.invokeLater(() -> {
+            if (fileCurrent != null && fileCurrent.isFile())
+                load(fileCurrent, true);
+        });
+    }
+
+
+    /**
+     * Renders the current file in the current typography at the current
+     * scale.
      *
      * @param keepScroll true to keep the relative scroll position, false to
      *                   start at the top
@@ -197,9 +574,7 @@ public class MarkdownViewerGUI extends JFrame {
         if (fileCurrent == null)
             return;
 
-        Font fontDefault = UIManager.getFont("Label.font");
-        Font fontBase = fontDefault.deriveFont(Math.max(1f, fontDefault.getSize2D() * percentFont / 100f));
-        String html = mdHtml.toHtml(markdownCurrent, fontBase);
+        String html = mdHtml.toHtml(markdownCurrent, typoActive, percentScale / 100f);
 
         HTMLDocument doc = (HTMLDocument) kitHtml.createDefaultDocument();
         try {
@@ -217,11 +592,23 @@ public class MarkdownViewerGUI extends JFrame {
         double fracScroll = keepScroll && rangeOld > 0 ? (double) barVert.getValue() / rangeOld : 0;
 
         paneView.setDocument(doc);
+        paneView.setBackground(background());
+        barSearch.refresh();
 
         SwingUtilities.invokeLater(() -> {
             int rangeNew = barVert.getMaximum() - barVert.getVisibleAmount();
             barVert.setValue((int) Math.round(fracScroll * rangeNew));
         });
+    }
+
+
+    /**
+     * @return the colour behind the document, so that the area below a short
+     *         document matches the typography
+     */
+    private Color background() {
+        Color color = typoActive.style(MdElement.DOCUMENT).getColorBack();
+        return color == null ? Color.WHITE : color;
     }
 
 
@@ -308,40 +695,144 @@ public class MarkdownViewerGUI extends JFrame {
 
 
     /**
+     * @param elem a document element
+     * @return the Markdown construct the element belongs to, taken from the
+     *         innermost tag that names one
+     */
+    private static MdElement elementOf(Element elem) {
+        Element elemUp = elem;
+        while (elemUp != null) {
+            Object tag = elemUp.getAttributes().getAttribute(StyleConstants.NameAttribute);
+            if (tag == HTML.Tag.H1)
+                return MdElement.H1;
+            if (tag == HTML.Tag.H2)
+                return MdElement.H2;
+            if (tag == HTML.Tag.H3)
+                return MdElement.H3;
+            if (tag == HTML.Tag.H4)
+                return MdElement.H4;
+            if (tag == HTML.Tag.H5)
+                return MdElement.H5;
+            if (tag == HTML.Tag.H6)
+                return MdElement.H6;
+            if (tag == HTML.Tag.LI) {
+                return "task".equals(elemUp.getAttributes().getAttribute(HTML.Attribute.CLASS))
+                        ? MdElement.TASK_ITEM : MdElement.LIST_ITEM;
+            }
+            if (tag == HTML.Tag.TH)
+                return MdElement.TABLE_HEADER;
+            if (tag == HTML.Tag.TD)
+                return MdElement.TABLE_CELL;
+            if (tag == HTML.Tag.BLOCKQUOTE)
+                return MdElement.BLOCKQUOTE;
+            if (tag == HTML.Tag.PRE)
+                return MdElement.CODE_BLOCK;
+            if (tag == HTML.Tag.P)
+                return MdElement.PARAGRAPH;
+
+            elemUp = elemUp.getParentElement();
+        }
+
+        return MdElement.DOCUMENT;
+    }
+
+
+    private static boolean isInPre(Element elem) {
+        Element elemUp = elem;
+        while (elemUp != null) {
+            if (elemUp.getAttributes().getAttribute(StyleConstants.NameAttribute) == HTML.Tag.PRE)
+                return true;
+
+            elemUp = elemUp.getParentElement();
+        }
+
+        return false;
+    }
+
+
+    /**
      * HTMLEditorKit that renders {@code <object>} and {@code <applet>} as
-     * nothing. Swing's ObjectView instantiates any class named in raw HTML,
-     * which a Markdown file may contain.
+     * nothing, paints the bullets of unordered lists itself and applies the
+     * typography's line spacing. Swing's ObjectView instantiates any class
+     * named in raw HTML, which a Markdown file may contain, and Swing ignores
+     * the CSS {@code line-height} property.
      */
     private static final class SafeHtmlKit extends HTMLEditorKit {
 
         private static final long serialVersionUID = 1L;
 
-        private static final ViewFactory FACTORY = new HTMLFactory() {
+        private final transient ViewFactory factory;
 
-            @Override
-            public View create(Element elem) {
-                Object tag = elem.getAttributes().getAttribute(StyleConstants.NameAttribute);
-                if (tag == HTML.Tag.UL)
-                    return new BulletListView(elem);
 
-                if (tag == HTML.Tag.OBJECT || tag == HTML.Tag.APPLET) {
-                    return new ComponentView(elem) {
+        SafeHtmlKit(Supplier<Typography> supTypo) {
+            factory = new HTMLFactory() {
 
-                        @Override
-                        protected Component createComponent() {
-                            return null;
-                        }
-                    };
+                @Override
+                public View create(Element elem) {
+                    Object tag = elem.getAttributes().getAttribute(StyleConstants.NameAttribute);
+                    if (tag == HTML.Tag.UL)
+                        return new BulletListView(elem, supTypo);
+
+                    if (tag == HTML.Tag.OBJECT || tag == HTML.Tag.APPLET) {
+                        return new ComponentView(elem) {
+
+                            @Override
+                            protected Component createComponent() {
+                                return null;
+                            }
+                        };
+                    }
+
+                    // Swing lays code blocks out line by line, so their
+                    // implied paragraphs must keep the view Swing picks
+                    boolean isPara = tag == HTML.Tag.P || tag == HTML.Tag.H1 || tag == HTML.Tag.H2
+                            || tag == HTML.Tag.H3 || tag == HTML.Tag.H4 || tag == HTML.Tag.H5
+                            || tag == HTML.Tag.H6 || (tag == HTML.Tag.IMPLIED && !isInPre(elem));
+                    if (isPara)
+                        return new SpacedParagraphView(elem, supTypo);
+
+                    return super.create(elem);
                 }
-
-                return super.create(elem);
-            }
-        };
+            };
+        }
 
 
         @Override
         public ViewFactory getViewFactory() {
-            return FACTORY;
+            return factory;
+        }
+    }
+
+
+    /**
+     * Paragraph that takes its line spacing from the typography. Spacing of
+     * zero on an element falls back on the document's own spacing, so the
+     * document element sets the default.
+     */
+    private static final class SpacedParagraphView extends ParagraphView {
+
+        private final Supplier<Typography> supTypo;
+
+
+        SpacedParagraphView(Element elem, Supplier<Typography> supTypo) {
+            super(elem);
+            this.supTypo = supTypo;
+        }
+
+
+        @Override
+        protected void setPropertiesFromAttributes() {
+            super.setPropertiesFromAttributes();
+
+            Typography typo = supTypo == null ? null : supTypo.get();
+            if (typo == null)
+                return;
+
+            float spacing = typo.style(elementOf(getElement())).getLineSpacing();
+            if (spacing == 0)
+                spacing = typo.style(MdElement.DOCUMENT).getLineSpacing();
+
+            setLineSpacing(spacing);
         }
     }
 
@@ -355,8 +846,12 @@ public class MarkdownViewerGUI extends JFrame {
      */
     private static final class BulletListView extends ListView {
 
-        BulletListView(Element elem) {
+        private final Supplier<Typography> supTypo;
+
+
+        BulletListView(Element elem, Supplier<Typography> supTypo) {
             super(elem);
+            this.supTypo = supTypo;
         }
 
 
@@ -368,6 +863,15 @@ public class MarkdownViewerGUI extends JFrame {
             AttributeSet attrItem = viewItem.getElement().getAttributes();
             if (attrItem.getAttribute(StyleConstants.NameAttribute) != HTML.Tag.LI
                     || "task".equals(attrItem.getAttribute(HTML.Attribute.CLASS)))
+                return;
+
+            Typography typo = supTypo == null ? null : supTypo.get();
+            if (typo == null)
+                return;
+
+            int level = level();
+            String shape = typo.bulletShape(level);
+            if ("none".equals(shape))
                 return;
 
             Graphics2D g2 = (Graphics2D) g.create();
@@ -393,19 +897,18 @@ public class MarkdownViewerGUI extends JFrame {
                 float heightX = (float) font.createGlyphVector(g2.getFontRenderContext(), "x").getVisualBounds()
                         .getHeight();
                 float sizeFont = font.getSize2D();
-                float diam = Math.max(4f, sizeFont * 0.36f);
+                float diam = Math.max(3f, sizeFont * typo.getBulletPercent() / 100f);
                 float x = alloc.x - sizeFont * 0.5f - diam;
                 float y = baseline - heightX / 2f - diam / 2f;
 
-                int level = level();
-                if (level == 0)
-                    g2.fill(new Ellipse2D.Float(x, y, diam, diam));
-                else if (level == 1) {
+                if ("circle".equals(shape)) {
                     g2.setStroke(new BasicStroke(Math.max(1f, sizeFont / 14f)));
                     g2.draw(new Ellipse2D.Float(x, y, diam, diam));
                 }
-                else
+                else if ("square".equals(shape))
                     g2.fill(new Rectangle2D.Float(x, y, diam, diam));
+                else
+                    g2.fill(new Ellipse2D.Float(x, y, diam, diam));
             }
             finally {
                 g2.dispose();

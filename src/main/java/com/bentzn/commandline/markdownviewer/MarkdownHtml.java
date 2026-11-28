@@ -1,6 +1,5 @@
 package com.bentzn.commandline.markdownviewer;
 
-import java.awt.Font;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -22,7 +21,8 @@ import org.commonmark.renderer.html.HtmlRenderer;
 
 /**
  * Converts GitHub flavoured Markdown to the HTML 3.2 dialect that Swing's
- * HTMLEditorKit understands, with an embedded style sheet.
+ * HTMLEditorKit understands, with the style sheet of the {@link Typography}
+ * it is given.
  * <p>
  * Two GFM constructs are rendered differently from the reference output
  * because Swing does not support the reference form: strikethrough is
@@ -33,20 +33,19 @@ import org.commonmark.renderer.html.HtmlRenderer;
  */
 public final class MarkdownHtml {
 
-    private static final String COLOR_TEXT = "#1f2328";
-    private static final String COLOR_MUTED = "#59636e";
-    private static final String COLOR_LINK = "#0969da";
-    private static final String COLOR_BORDER = "#d1d9e0";
-    private static final String COLOR_CODE_BG = "#f6f8fa";
-    private static final String COLOR_CODE_TEXT = "#953800";
-    private static final String COLOR_HEADING = "#0550ae";
-
+    private final List<Extension> lstExt;
     private final Parser parser;
     private final HtmlRenderer renderer;
 
+    /** Built the first time the PDF exporter needs raw HTML shown as text. */
+    private HtmlRenderer rendererEscaped;
+
+    /** The cell padding of the table the renderer is working on. */
+    private int cellPadding;
+
 
     public MarkdownHtml() {
-        List<Extension> lstExt = List.of(
+        lstExt = List.of(
                 TablesExtension.create(),
                 StrikethroughExtension.create(),
                 AutolinkExtension.create(),
@@ -59,7 +58,7 @@ public final class MarkdownHtml {
                 .percentEncodeUrls(true)
                 .nodeRendererFactory(StrikeRenderer::new)
                 .nodeRendererFactory(TaskMarkerRenderer::new)
-                .attributeProviderFactory(ctx -> MarkdownHtml::setAttributes)
+                .attributeProviderFactory(ctx -> this::setAttributes)
                 .extensions(lstExt)
                 .build();
     }
@@ -67,26 +66,74 @@ public final class MarkdownHtml {
 
     /**
      * @param markdown the Markdown source
-     * @param fontBase the font body text is set in; headings and code scale
-     *                 from its size
+     * @param typo     the typography the document is set in
+     * @param scale    the UI scaling the viewer is set to, 1.0 for 100 %
      * @return a complete HTML document with an embedded style sheet
      */
-    public String toHtml(String markdown, Font fontBase) {
+    public String toHtml(String markdown, Typography typo, float scale) {
+        cellPadding = typo.cellPadding(scale);
         String body = renderer.render(parser.parse(markdown));
-        return "<html><head><style type=\"text/css\">" + css(fontBase) + "</style></head><body>"
+
+        return "<html><head><style type=\"text/css\">" + typo.toCss(scale)
+                + "</style></head><body>" + body + "</body></html>";
+    }
+
+
+    /**
+     * The same document as well formed XHTML with the typography expressed
+     * as CSS 2.1, for the PDF exporter. Cell padding goes in as CSS there,
+     * so the HTML attribute is set to zero.
+     *
+     * @param markdown  the Markdown source
+     * @param typo      the typography the document is set in
+     * @param options   the page, its margins and the page number
+     * @param escapeRaw true to show raw HTML in the file as text instead of
+     *                  passing it through, for a file whose raw HTML is not
+     *                  well formed
+     * @return a complete XHTML document with an embedded style sheet
+     */
+    public String toPrintHtml(String markdown, Typography typo, PdfOptions options,
+            boolean escapeRaw) {
+        cellPadding = 0;
+        String body = (escapeRaw ? rendererEscaped() : renderer).render(parser.parse(markdown));
+
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                + "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head>"
+                + "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\"/>"
+                + "<style type=\"text/css\">" + typo.toPrintCss(options) + "</style></head><body>"
                 + body + "</body></html>";
     }
 
 
     /**
-     * Swing ignores CSS cell spacing, so tables get it as HTML 3.2 attributes.
-     * Task list items are marked so the viewer paints no bullet for them; the
-     * ballot box takes its place.
+     * @return a renderer that writes raw HTML out as text, so that a file
+     *         whose raw HTML is not well formed can still be rendered
      */
-    private static void setAttributes(Node node, String tagName, Map<String, String> mapAttr) {
+    private HtmlRenderer rendererEscaped() {
+        if (rendererEscaped == null) {
+            rendererEscaped = HtmlRenderer.builder()
+                    .percentEncodeUrls(true)
+                    .escapeHtml(true)
+                    .nodeRendererFactory(StrikeRenderer::new)
+                    .nodeRendererFactory(TaskMarkerRenderer::new)
+                    .attributeProviderFactory(ctx -> this::setAttributes)
+                    .extensions(lstExt)
+                    .build();
+        }
+
+        return rendererEscaped;
+    }
+
+
+    /**
+     * Swing ignores CSS cell spacing and cell padding, so tables get them as
+     * HTML 3.2 attributes. Task list items are marked so the viewer paints no
+     * bullet for them; the ballot box takes its place.
+     */
+    private void setAttributes(Node node, String tagName, Map<String, String> mapAttr) {
         if (node instanceof TableBlock) {
             mapAttr.put("cellspacing", "0");
-            mapAttr.put("cellpadding", "6");
+            mapAttr.put("cellpadding", String.valueOf(cellPadding));
         }
         else if (node instanceof ListItem && isTaskItem((ListItem) node))
             mapAttr.put("class", "task");
@@ -99,44 +146,6 @@ public final class MarkdownHtml {
             return true;
 
         return nodeFirst != null && nodeFirst.getFirstChild() instanceof TaskListItemMarker;
-    }
-
-
-    private static String css(Font fontBase) {
-        int sizeBase = fontBase.getSize();
-        String family = fontBase.getFamily();
-        long indentList = Math.round(sizeBase * 1.8);
-
-        return "body { font-family: '" + family + "'; font-size: " + sizeBase + "pt; color: " + COLOR_TEXT
-                + "; background-color: #ffffff; margin: 12px 20px 20px 20px; }"
-                + "p { margin-top: 0; margin-bottom: 10px; }"
-                + "h1, h2, h3, h4, h5, h6 { color: " + COLOR_HEADING + "; margin-top: 18px; margin-bottom: 8px; }"
-                + "h1 { font-size: " + Math.round(sizeBase * 2.0) + "pt; border-bottom: 1px solid " + COLOR_BORDER
-                + "; padding-bottom: 4px; }"
-                + "h2 { font-size: " + Math.round(sizeBase * 1.5) + "pt; border-bottom: 1px solid " + COLOR_BORDER
-                + "; padding-bottom: 4px; }"
-                + "h3 { font-size: " + Math.round(sizeBase * 1.25) + "pt; }"
-                + "h4 { font-size: " + sizeBase + "pt; }"
-                + "h5 { font-size: " + Math.round(sizeBase * 0.875) + "pt; }"
-                + "h6 { font-size: " + Math.round(sizeBase * 0.85) + "pt; color: " + COLOR_MUTED + "; }"
-                + "a { color: " + COLOR_LINK + "; text-decoration: none; }"
-                + "code { font-family: Monospaced; font-size: " + sizeBase + "pt; color: " + COLOR_CODE_TEXT
-                + "; background-color: " + COLOR_CODE_BG + "; }"
-                + "pre { font-family: Monospaced; font-size: " + sizeBase + "pt; background-color: " + COLOR_CODE_BG
-                + "; border: 1px solid " + COLOR_BORDER + "; padding: 10px; margin-top: 0; margin-bottom: 10px; }"
-                + "pre code { color: " + COLOR_TEXT + "; }"
-                + "blockquote { color: " + COLOR_MUTED + "; border-left: 4px solid " + COLOR_BORDER
-                + "; padding-left: 12px; margin: 0 0 10px 0; }"
-                + "ul, ol { margin-top: 0; margin-bottom: 10px; margin-left-ltr: " + indentList + "px; margin-left: " + indentList
-                + "px; }"
-                + "ul { list-style-type: none; }"
-                + "li ul, li ol { margin-bottom: 0; }"
-                + "li { margin-bottom: 2px; }"
-                + "table { margin-bottom: 10px; }"
-                + "th { background-color: " + COLOR_CODE_BG + "; font-weight: bold; border: 1px solid "
-                + COLOR_BORDER + "; }"
-                + "td { border: 1px solid " + COLOR_BORDER + "; }"
-                + "hr { color: " + COLOR_BORDER + "; }";
     }
 
 
