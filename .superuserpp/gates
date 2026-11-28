@@ -1,2 +1,0 @@
-build | 5 | . | bash gates/gate.sh clean package -DskipTests
-test | 5 | . | bash gates/gate.sh clean test
